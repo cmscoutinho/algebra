@@ -7,6 +7,10 @@ import { criarMonitor, entrarTelaCheia, sairTelaCheia } from './monitor.js';
 import { desbloquearAudio, iniciarAlarme, pararAlarme } from './alarme.js';
 import { obterIdentidade } from './identidade.js';
 
+// estado da calculadora flutuante (declarado no topo: a página inicial já chama destruirCalculadora)
+const CALC = { el: null, visor: null, res: null, hist: null, ans: null, historico: [] };
+const CHAVE_CALC = 'prova_alg3_calc_pos';
+
 const esperarIdentidade = () => Promise.race([obterIdentidade(), new Promise(r => setTimeout(r, 2500))]);
 
 const app = $('#app');
@@ -26,6 +30,7 @@ let statusServidor = null;
 let relogioLanding = null;
 
 async function paginaInicial(msgErro) {
+  destruirCalculadora();
   obterIdentidade(); // IP público e computador: vão junto com o início da prova
   document.body.classList.remove('em-prova', 'modo-sae');
   app.innerHTML = '';
@@ -260,6 +265,7 @@ function montarLayout() {
       h('div', { class: 'espaco' }),
       P.el.salvo, P.sae ? null : P.el.ocorr, P.el.relogio,
       P.sae || ((s.config && s.config.maxIntegrantes) || 1) <= 1 ? null : h('button', { class: 'btn sec peq', onclick: modalIntegrantes }, '👥 Integrantes'),
+      h('button', { class: 'btn sec peq', onclick: () => alternarCalculadora(), title: 'Abrir ou fechar a calculadora (janela flutuante dentro da prova)' }, '🧮 Calculadora'),
       h('button', { class: 'btn sec peq', onclick: mostrarInstrucoes }, '📋 Instruções'),
       h('button', { class: 'btn sucesso peq', onclick: () => entregar(false) }, '✔ Entregar prova')),
     P.el.corpo);
@@ -589,6 +595,7 @@ const nomeArquivo = s => 'Prova_ED_' + (s.matriculas || []).join('_') + '_' + s.
 
 async function telaFinal(sessao, { codigo, entregueEm, logo, respostas, nEventos }) {
   encerrarTimers();
+  destruirCalculadora();
   document.body.classList.remove('em-prova', 'modo-sae');
   const cfg = sessao.config;
   const resp = respostas || sessao.respostas || {};
@@ -612,3 +619,214 @@ async function telaFinal(sessao, { codigo, entregueEm, logo, respostas, nEventos
 }
 
 paginaInicial();
+
+
+/* ============================================================
+ *  Calculadora flutuante
+ *  Janela DENTRO da página (position: fixed), aberta pelo botão "🧮 Calculadora" da barra da prova.
+ *  Como não é uma nova janela nem uma nova aba, não tira o foco da página nem sai da tela cheia:
+ *  não gera ocorrência. Pode ser arrastada pela barra de título, minimizada e fechada; a conta e o
+ *  histórico continuam ao trocar de questão. "Copiar" passa pelo evento de cópia da página, então o
+ *  resultado pode ser colado nas respostas (o bloqueio só barra conteúdo vindo de fora da prova).
+ * ============================================================ */
+
+
+function estiloCalculadora() {
+  if (document.getElementById('calc-estilo')) return;
+  const st = document.createElement('style');
+  st.id = 'calc-estilo';
+  st.textContent = `
+.calc { position: fixed; z-index: 7000; width: 300px; max-width: calc(100vw - 16px); background: #fff; color: #1c2030; border: 1px solid #c9cfe0; border-radius: 12px; box-shadow: 0 12px 34px rgba(20,23,52,.28); font-family: Arial, Helvetica, sans-serif; user-select: none; }
+.calc.oculta { display: none; }
+.calc-topo { display: flex; align-items: center; gap: 6px; padding: 7px 8px 7px 12px; background: #1f2a6b; color: #fff; border-radius: 11px 11px 0 0; cursor: move; touch-action: none; }
+.calc-topo b { flex: 1; font-size: 14px; }
+.calc-topo button { width: 30px; height: 28px; border: 0; border-radius: 6px; background: rgba(255,255,255,.14); color: #fff; font-size: 15px; cursor: pointer; }
+.calc-topo button:hover { background: rgba(255,255,255,.28); }
+.calc.minimizada .calc-corpo { display: none; }
+.calc.minimizada .calc-topo { border-radius: 11px; }
+.calc-corpo { padding: 10px; }
+.calc-visor { width: 100%; box-sizing: border-box; font: 20px/1.2 'Courier New', monospace; text-align: right; padding: 8px 10px; border: 1.5px solid #c9cfe0; border-radius: 8px; background: #f7f8fc; color: #1c2030; user-select: text; }
+.calc-visor:focus { outline: none; border-color: #1f2a6b; box-shadow: 0 0 0 3px rgba(31,42,107,.15); }
+.calc-res { min-height: 26px; margin: 4px 2px 8px; text-align: right; font: 700 20px 'Courier New', monospace; color: #1f2a6b; user-select: text; word-break: break-all; }
+.calc-res.erro { color: #c53030; font: 600 13px Arial, sans-serif; }
+.calc-teclas { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.calc-teclas button { height: 40px; border: 1px solid #d5d9e6; border-radius: 8px; background: #f4f6fb; color: #1c2030; font: 600 16px Arial, sans-serif; cursor: pointer; }
+.calc-teclas button:hover { background: #e7ebf6; }
+.calc-teclas button.op { background: #e9edfa; color: #1f2a6b; }
+.calc-teclas button.fn { background: #eef0f5; font-size: 14px; }
+.calc-teclas button.limpa { background: #fdecec; color: #b42318; }
+.calc-teclas button.igual { background: #1f2a6b; color: #fff; border-color: #1f2a6b; }
+.calc-teclas button.largo { grid-column: span 2; }
+.calc-acoes { display: flex; gap: 6px; margin-top: 8px; }
+.calc-acoes button { flex: 1; height: 32px; border: 1px solid #c9cfe0; border-radius: 8px; background: #fff; color: #1f2a6b; font: 600 13px Arial, sans-serif; cursor: pointer; }
+.calc-hist { margin-top: 8px; max-height: 120px; overflow: auto; border-top: 1px dashed #dde1ee; padding-top: 6px; font: 13px 'Courier New', monospace; }
+.calc-hist div { display: flex; justify-content: space-between; gap: 8px; padding: 3px 4px; border-radius: 6px; cursor: pointer; }
+.calc-hist div:hover { background: #f1f3f9; }
+.calc-hist span:last-child { font-weight: 700; color: #1f2a6b; }
+.calc-dica { margin-top: 6px; font-size: 11px; color: #6b7194; line-height: 1.35; }
+`;
+  document.head.append(st);
+}
+
+/** Avalia a expressão (sem eval): + − × ÷ ^ ² √ ( ) e vírgula ou ponto decimal; "Ans" = último resultado. */
+function avaliarExpressao(txt, ans) {
+  const s = String(txt).replace(/\s+/g, '').replace(/[−–—]/g, '-').replace(/[×x*·]/gi, '*').replace(/[÷:]/g, '/').replace(/,/g, '.').replace(/ans/gi, 'A');
+  if (!s) throw new Error('Digite uma conta.');
+  let i = 0;
+  const ver = () => s[i];
+  const comer = c => { if (s[i] === c) { i++; return true; } return false; };
+  const numero = () => {
+    const ini = i;
+    while (i < s.length && /[0-9.]/.test(s[i])) i++;
+    const t = s.slice(ini, i);
+    if (!t || (t.match(/\./g) || []).length > 1) throw new Error('Número inválido.');
+    return parseFloat(t);
+  };
+  const primario = () => {
+    if (comer('(')) { const v = expr(); if (!comer(')')) throw new Error('Falta fechar um parêntese.'); return v; }
+    if (comer('A')) { if (ans === null || ans === undefined) throw new Error('Ainda não há resultado anterior (Ans).'); return ans; }
+    if (/[0-9.]/.test(ver() || '')) return numero();
+    throw new Error(i >= s.length ? 'A conta está incompleta.' : 'Símbolo inesperado: “' + s[i] + '”.');
+  };
+  const posfixo = () => { let v = primario(); while (comer('²')) v = v * v; return v; };
+  const potencia = () => { const b = posfixo(); if (comer('^')) return Math.pow(b, unario()); return b; };
+  const unario = () => {
+    if (comer('-')) return -unario();
+    if (comer('+')) return unario();
+    if (comer('√')) { const v = unario(); if (v < 0) throw new Error('Raiz de número negativo.'); return Math.sqrt(v); }
+    return potencia();
+  };
+  const termo = () => {
+    let v = unario();
+    for (;;) {
+      if (comer('*')) v *= unario();
+      else if (comer('/')) { const d = unario(); if (d === 0) throw new Error('Divisão por zero.'); v /= d; }
+      else if (/[(√A0-9.]/.test(ver() || '')) v *= unario(); // multiplicação implícita: 2(3+1), 3√16
+      else return v;
+    }
+  };
+  const expr = () => { let v = termo(); for (;;) { if (comer('+')) v += termo(); else if (comer('-')) v -= termo(); else return v; } };
+  const v = expr();
+  if (i < s.length) throw new Error(s[i] === ')' ? 'Há um parêntese fechando sem abrir.' : 'Símbolo inesperado: “' + s[i] + '”.');
+  if (!Number.isFinite(v)) throw new Error('Resultado inválido.');
+  return v;
+}
+
+function fmtCalc(v) {
+  if (Math.abs(v - Math.round(v)) < 1e-9) return String(Math.round(v)).replace('-', '−');
+  return String(Number(v.toFixed(6))).replace('.', ',').replace('-', '−');
+}
+
+function montarCalculadora() {
+  estiloCalculadora();
+  const visor = h('input', { type: 'text', class: 'calc-visor', autocomplete: 'off', spellcheck: 'false', placeholder: 'ex.: √(12² + 5²)', 'aria-label': 'Conta' });
+  const res = h('div', { class: 'calc-res', 'aria-live': 'polite' });
+  const hist = h('div', { class: 'calc-hist' });
+  const inserir = t => {
+    const a = visor.selectionStart ?? visor.value.length, b = visor.selectionEnd ?? visor.value.length;
+    visor.value = visor.value.slice(0, a) + t + visor.value.slice(b);
+    const p = a + t.length; visor.focus(); try { visor.setSelectionRange(p, p); } catch (e) { /* ok */ }
+    previa();
+  };
+  const previa = () => {
+    res.classList.remove('erro');
+    try { res.textContent = visor.value.trim() ? '= ' + fmtCalc(avaliarExpressao(visor.value, CALC.ans)) : ''; } catch (e) { res.textContent = ''; }
+  };
+  const calcular = () => {
+    if (!visor.value.trim()) return;
+    try {
+      const v = avaliarExpressao(visor.value, CALC.ans);
+      CALC.ans = v;
+      CALC.historico.unshift({ conta: visor.value.trim(), r: fmtCalc(v) });
+      CALC.historico = CALC.historico.slice(0, 8);
+      res.classList.remove('erro'); res.textContent = '= ' + fmtCalc(v);
+      visor.value = fmtCalc(v); visor.focus(); visor.select();
+      desenharHist();
+    } catch (e) { res.classList.add('erro'); res.textContent = e.message; }
+  };
+  const desenharHist = () => {
+    hist.innerHTML = '';
+    CALC.historico.forEach(x => hist.append(h('div', { title: 'Clique para usar este resultado', onclick: () => inserir(x.r.replace('−', '-')) }, h('span', {}, x.conta), h('span', {}, '= ' + x.r))));
+    hist.style.display = CALC.historico.length ? '' : 'none';
+  };
+  // copiar pelo evento de cópia da própria página (o monitor registra como conteúdo interno)
+  const copiar = () => {
+    const t = (CALC.ans !== null && CALC.ans !== undefined) ? fmtCalc(CALC.ans).replace('−', '-') : visor.value.trim();
+    if (!t) return;
+    const ta = h('textarea', { style: { position: 'fixed', left: '-9999px', top: '0' } });
+    ta.value = t; document.body.append(ta); ta.focus(); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove(); visor.focus();
+    toast(ok ? 'Resultado copiado: ' + t + '. Cole na caixa da resposta com Ctrl+V.' : 'Não foi possível copiar; digite o valor na resposta.', ok ? 'ok' : 'aviso', 3000);
+  };
+  const limpar = () => { visor.value = ''; res.textContent = ''; res.classList.remove('erro'); visor.focus(); };
+  const apagar = () => {
+    const a = visor.selectionStart ?? visor.value.length, b = visor.selectionEnd ?? visor.value.length;
+    if (a !== b) visor.value = visor.value.slice(0, a) + visor.value.slice(b);
+    else if (a > 0) visor.value = visor.value.slice(0, a - 1) + visor.value.slice(a);
+    const p = a !== b ? a : Math.max(0, a - 1); visor.focus(); try { visor.setSelectionRange(p, p); } catch (e) { /* ok */ }
+    previa();
+  };
+  const T = (rot, acao, cls, titulo) => h('button', { type: 'button', class: cls || '', title: titulo || '', onmousedown: e => e.preventDefault(), onclick: acao }, rot);
+  const teclas = h('div', { class: 'calc-teclas' },
+    T('C', limpar, 'limpa', 'Limpar a conta'), T('⌫', apagar, 'fn', 'Apagar o último caractere'), T('(', () => inserir('(')), T(')', () => inserir(')')), T('÷', () => inserir('÷'), 'op'),
+    T('7', () => inserir('7')), T('8', () => inserir('8')), T('9', () => inserir('9')), T('×', () => inserir('×'), 'op'), T('√', () => inserir('√('), 'fn', 'Raiz quadrada'),
+    T('4', () => inserir('4')), T('5', () => inserir('5')), T('6', () => inserir('6')), T('−', () => inserir('−'), 'op'), T('x²', () => inserir('²'), 'fn', 'Ao quadrado'),
+    T('1', () => inserir('1')), T('2', () => inserir('2')), T('3', () => inserir('3')), T('+', () => inserir('+'), 'op'), T('xʸ', () => inserir('^'), 'fn', 'Potência (ex.: 2^3)'),
+    T('0', () => inserir('0'), 'largo'), T(',', () => inserir(',')), T('Ans', () => inserir('Ans'), 'fn', 'Último resultado'), T('=', calcular, 'igual', 'Calcular (Enter)'));
+  visor.addEventListener('input', previa);
+  visor.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); calcular(); }
+    else if (e.key === 'Escape') { e.preventDefault(); visor.value ? limpar() : alternarCalculadora(false); }
+  });
+  const btnMin = h('button', { type: 'button', title: 'Minimizar', onclick: () => el.classList.toggle('minimizada') }, '–');
+  const topo = h('div', { class: 'calc-topo' }, h('b', {}, '🧮 Calculadora'), btnMin, h('button', { type: 'button', title: 'Fechar (a conta e o histórico ficam guardados)', onclick: () => alternarCalculadora(false) }, '×'));
+  const el = h('div', { class: 'calc oculta', role: 'dialog', 'aria-label': 'Calculadora' }, topo,
+    h('div', { class: 'calc-corpo' }, visor, res, teclas,
+      h('div', { class: 'calc-acoes' }, h('button', { type: 'button', onclick: copiar, title: 'Copia o último resultado para colar numa resposta' }, '⧉ Copiar resultado'), h('button', { type: 'button', onclick: () => { CALC.historico = []; desenharHist(); } }, 'Limpar histórico')),
+      hist, h('div', { class: 'calc-dica' }, 'Digite pelo teclado ou use os botões. Enter calcula; Esc limpa. Vírgula ou ponto para decimais; “Ans” é o último resultado. Arraste pela barra azul.')));
+  desenharHist();
+  // arrastar pela barra de título (mouse, caneta ou toque), sempre dentro da tela
+  let arr = null;
+  const limitar = (x, y) => [Math.max(4, Math.min(window.innerWidth - el.offsetWidth - 4, x)), Math.max(4, Math.min(window.innerHeight - 40, y))];
+  topo.addEventListener('pointerdown', e => {
+    if (e.target.closest('button')) return;
+    const r = el.getBoundingClientRect(); arr = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    topo.setPointerCapture(e.pointerId); e.preventDefault();
+  });
+  topo.addEventListener('pointermove', e => {
+    if (!arr) return;
+    const [x, y] = limitar(e.clientX - arr.dx, e.clientY - arr.dy);
+    el.style.left = x + 'px'; el.style.top = y + 'px'; el.style.right = 'auto';
+  });
+  topo.addEventListener('pointerup', () => {
+    if (!arr) return; arr = null;
+    try { sessionStorage.setItem(CHAVE_CALC, JSON.stringify({ x: el.offsetLeft, y: el.offsetTop })); } catch (e) { /* ok */ }
+  });
+  window.addEventListener('resize', () => { if (!el.classList.contains('oculta') && el.style.left) { const [x, y] = limitar(el.offsetLeft, el.offsetTop); el.style.left = x + 'px'; el.style.top = y + 'px'; } });
+  document.body.append(el);
+  Object.assign(CALC, { el, visor, res, hist });
+}
+
+function alternarCalculadora(abrir) {
+  if (!CALC.el) montarCalculadora();
+  const el = CALC.el;
+  const mostrar = abrir === undefined ? el.classList.contains('oculta') : abrir;
+  el.classList.toggle('oculta', !mostrar);
+  if (mostrar) {
+    el.classList.remove('minimizada');
+    let pos = null;
+    try { pos = JSON.parse(sessionStorage.getItem(CHAVE_CALC) || 'null'); } catch (e) { pos = null; }
+    if (pos && Number.isFinite(pos.x)) {
+      el.style.left = Math.max(4, Math.min(window.innerWidth - el.offsetWidth - 4, pos.x)) + 'px';
+      el.style.top = Math.max(4, Math.min(window.innerHeight - 40, pos.y)) + 'px'; el.style.right = 'auto';
+    } else if (!el.style.left) { el.style.top = '76px'; el.style.right = '20px'; }
+    CALC.visor.focus();
+  }
+}
+
+function destruirCalculadora() {
+  if (CALC.el) CALC.el.remove();
+  Object.assign(CALC, { el: null, visor: null, res: null, hist: null, ans: null, historico: [] });
+}
