@@ -150,6 +150,7 @@ async function paginaInicial(msgErro) {
   atualizarFaixa();
   relogioLanding = setInterval(atualizarFaixa, 1000);
 
+  let iniciando = false;
   async function iniciar() {
     erro.classList.add('oculto');
     const cod = codigo.value.trim();
@@ -161,9 +162,12 @@ async function paginaInicial(msgErro) {
     if (vazio >= 0) return falha(integrantes.length === 1 ? 'Preencha nome completo e matrícula.' : 'Preencha nome completo e matrícula do ' + (vazio + 1) + 'º integrante (ou remova o campo).');
     if (integrantes.some(x => !/^\d{4,}$/.test(x.matricula.replace(/\D/g, '')))) return falha('Matrícula inválida: use apenas números.');
     if (!chkConc.checked) return falha('Confirme que leu as instruções.');
+    if (iniciando) return; // evita um segundo pedido enquanto o primeiro está em andamento
+    iniciando = true;
     desbloquearAudio(); // o alerta sonoro só funciona depois de um clique do usuário
     const pedidoTelaCheia = entrarTelaCheia(); // precisa ser chamado dentro do clique
     btnIniciar.disabled = true; btnIniciar.textContent = 'Preparando a prova…';
+    const esconder = mostrarCarregando('Iniciando a prova…');
     try {
       await esperarIdentidade();
       const s = await api('iniciar', dados, { tentativas: 2 });
@@ -171,7 +175,10 @@ async function paginaInicial(msgErro) {
       if (s.sae) sairTelaCheia(); // prova adaptada: tela cheia não é obrigatória
       clearInterval(relogioLanding);
       abrirProva(s);
+      esconder();
     } catch (e) {
+      esconder();
+      iniciando = false;
       sairTelaCheia();
       falha(e.message);
       btnIniciar.disabled = false; atualizarFaixa();
@@ -180,20 +187,53 @@ async function paginaInicial(msgErro) {
 }
 
 async function retomar(local) {
+  if (document.querySelector('.carregando-prova')) return; // já está retomando
   desbloquearAudio();
   const pedido = local.entregue || local.sae ? Promise.resolve() : entrarTelaCheia();
+  const esconder = mostrarCarregando(local.entregue ? 'Abrindo o comprovante…' : 'Retomando a prova…');
   try {
     await esperarIdentidade();
     const s = await api('retomar', { tentativaId: local.tentativaId, token: local.token }, { tentativas: 2 });
     await pedido;
     clearInterval(relogioLanding);
+    esconder();
     if (s.status !== 'em_andamento') { sairTelaCheia(); telaFinal(s, { codigo: s.codigo, entregueEm: null }); return; }
     abrirProva(s);
   } catch (e) {
+    esconder();
     sairTelaCheia();
     if (e.codigo === 'SESSAO_SUBSTITUIDA' || e.codigo === 'NAO_ENCONTRADA') localStorage.removeItem(CHAVE_SESSAO);
     paginaInicial(e.message);
   }
+}
+
+/**
+ * Aviso de carregamento em tela inteira (roda girando): aparece logo após o clique em
+ * "Iniciar prova"/"Retomar" e some quando a prova abre ou quando dá erro. Também impede um segundo clique.
+ * Devolve a função que o remove.
+ */
+function mostrarCarregando(titulo) {
+  if (!document.getElementById('carregando-estilo')) {
+    const st = document.createElement('style');
+    st.id = 'carregando-estilo';
+    st.textContent = `
+.carregando-prova { position: fixed; inset: 0; z-index: 9500; display: grid; place-items: center; background: rgba(20, 23, 52, .72); padding: 20px; }
+.carregando-caixa { background: #fff; color: #1c2030; border-radius: 14px; padding: 26px 30px; max-width: 380px; text-align: center; box-shadow: 0 14px 40px rgba(0,0,0,.3); }
+.carregando-roda { width: 46px; height: 46px; margin: 0 auto 14px; border-radius: 50%; border: 5px solid #e2e5ef; border-top-color: #1f2a6b; animation: carregando-gira .8s linear infinite; }
+.carregando-caixa h3 { margin: 0 0 6px; font-size: 1.15rem; color: #1f2a6b; }
+.carregando-caixa p { margin: 0; font-size: .95rem; line-height: 1.45; color: #3a4060; }
+@keyframes carregando-gira { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .carregando-roda { animation-duration: 2.4s; } }
+`;
+    document.head.append(st);
+  }
+  const el = h('div', { class: 'carregando-prova', role: 'alertdialog', 'aria-live': 'assertive', 'aria-label': titulo },
+    h('div', { class: 'carregando-caixa' },
+      h('div', { class: 'carregando-roda', 'aria-hidden': 'true' }),
+      h('h3', {}, titulo),
+      h('p', {}, h('b', {}, 'Não clique de novo.'), ' Aguarde: a prova abre sozinha em alguns segundos.')));
+  document.body.append(el);
+  return () => el.remove();
 }
 
 /* ============================================================
@@ -777,15 +817,15 @@ function montarCalculadora() {
     T('0', () => inserir('0'), 'largo'), T(',', () => inserir(',')), T('Ans', () => inserir('Ans'), 'fn', 'Último resultado'), T('=', calcular, 'igual', 'Calcular (Enter)'));
   visor.addEventListener('input', previa);
   visor.addEventListener('keydown', e => {
+    // (sem atalho no Esc: o navegador usa o Esc para sair da tela cheia, e a página não pode impedir isso)
     if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); calcular(); }
-    else if (e.key === 'Escape') { e.preventDefault(); visor.value ? limpar() : alternarCalculadora(false); }
   });
   const btnMin = h('button', { type: 'button', title: 'Minimizar', onclick: () => el.classList.toggle('minimizada') }, '–');
   const topo = h('div', { class: 'calc-topo' }, h('b', {}, '🧮 Calculadora'), btnMin, h('button', { type: 'button', title: 'Fechar (a conta e o histórico ficam guardados)', onclick: () => alternarCalculadora(false) }, '×'));
   const el = h('div', { class: 'calc oculta', role: 'dialog', 'aria-label': 'Calculadora' }, topo,
     h('div', { class: 'calc-corpo' }, visor, res, teclas,
       h('div', { class: 'calc-acoes' }, h('button', { type: 'button', onclick: copiar, title: 'Copia o último resultado para colar numa resposta' }, '⧉ Copiar resultado'), h('button', { type: 'button', onclick: () => { CALC.historico = []; desenharHist(); } }, 'Limpar histórico')),
-      hist, h('div', { class: 'calc-dica' }, 'Digite pelo teclado ou use os botões. Enter calcula; Esc limpa. Vírgula ou ponto para decimais; “Ans” é o último resultado. Arraste pela barra azul.')));
+      hist, h('div', { class: 'calc-dica' }, 'Digite pelo teclado ou use os botões. Enter calcula; o botão C limpa. Vírgula ou ponto para decimais; “Ans” é o último resultado. Arraste pela barra azul. Não use a tecla Esc: ela sai da tela cheia.')));
   desenharHist();
   // arrastar pela barra de título (mouse, caneta ou toque), sempre dentro da tela
   let arr = null;
